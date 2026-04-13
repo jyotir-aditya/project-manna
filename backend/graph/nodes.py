@@ -19,10 +19,11 @@ def format_transcript(messages):
     return transcript.replace("{", "{{").replace("}", "}}")
 
 def greeter(state: InterviewState):
-    mode = state.get("interview_mode", "hr")
+    mode = state.get("interview_mode", "exam")
     name = state.get("candidate_name", "there")
     
     greetings = {
+        "exam": f"Hi {name}, welcome to your Cuemath tutor screener. We'll have a short voice conversation to understand your communication style with children. How are you feeling today?",
         "hr": f"Hi {name}, great to meet you! I'm Alex, your HR interviewer today. I'll be asking a few questions to get to know you better. How are you doing?",
         "technical": f"Hey {name}, welcome! I'm Jordan and I'll be your technical interviewer today. I've had a chance to look over your background — excited to dive in. How are you?",
         "gd": f"Hi {name}! I'm Morgan, your Group Discussion facilitator today. We're going to debate a topic together — I'll play an active participant so it feels as real as possible. Ready to jump in?",
@@ -31,7 +32,7 @@ def greeter(state: InterviewState):
     return {"messages": [AIMessage(content=greeting)], "current_phase": "greeting", "questions_asked": []}
 
 def question_selector(state: InterviewState):
-    mode = state.get("interview_mode", "hr")
+    mode = state.get("interview_mode", "exam")
     safe_resume = state.get("resume_text", "No resume provided.")[:5000].replace("{", "{{").replace("}", "}}")
     
     system_prompt = get_system_prompt(mode)
@@ -42,6 +43,7 @@ def question_selector(state: InterviewState):
     
     # Mode-specific instruction for question selection
     instructions = {
+        "exam": "Ask the next tutor-screening question focusing on clarity, warmth, patience, simplification for kids, and fluency. Keep it natural and concise.",
         "hr": "Please ask the next HR question from your question bank that hasn't been asked yet. Keep it brief and conversational.",
         "technical": "Ask the next technical question about a specific part of their resume that hasn't been explored yet. Be specific and targeted.",
         "gd": "Introduce the discussion topic if you haven't already, or introduce a new angle / counterpoint to keep the debate alive. Stay sharp and brief.",
@@ -55,7 +57,7 @@ def question_selector(state: InterviewState):
     return {"messages": [response], "current_phase": "question", "followup_count": 0}
 
 def responder(state: InterviewState):
-    mode = state.get("interview_mode", "hr")
+    mode = state.get("interview_mode", "exam")
     safe_resume = state.get("resume_text", "No resume provided.")[:5000].replace("{", "{{").replace("}", "}}")
     
     system_prompt = get_system_prompt(mode)
@@ -75,8 +77,9 @@ def followup_decider(state: InterviewState):
     return {}
 
 def edge_case_handler(state: InterviewState):
-    mode = state.get("interview_mode", "hr")
+    mode = state.get("interview_mode", "exam")
     prompts = {
+        "exam": "Could you share a concrete example of how you'd explain that to a child?",
         "hr": "I'd love to hear a bit more about that. Could you walk me through a specific example?",
         "technical": "Interesting — could you give me more technical detail on how that actually worked?",
         "gd": "That's an interesting point — could you expand on your reasoning a bit more?",
@@ -85,8 +88,9 @@ def edge_case_handler(state: InterviewState):
     return {"messages": [AIMessage(content=msg)], "current_phase": "followup"}
 
 def closer(state: InterviewState):
-    mode = state.get("interview_mode", "hr")
+    mode = state.get("interview_mode", "exam")
     closers = {
+        "exam": "Thanks for your time today. This concludes the tutor screener. We'll review your communication and tutoring style and get back to you soon.",
         "hr": "That's all the questions I have for today! It was really lovely getting to know you. The team will review this and be in touch soon. Best of luck!",
         "technical": "That wraps up our technical session! Really enjoyed exploring your background. The team will be in touch with feedback. Have a great day!",
         "gd": "Great discussion today — you brought some really solid arguments to the table! That's a wrap on our GD session. The feedback will be shared with you soon.",
@@ -95,12 +99,15 @@ def closer(state: InterviewState):
     return {"messages": [AIMessage(content=msg)], "current_phase": "closer"}
 
 def assessor(state: InterviewState):
-    mode = state.get("interview_mode", "hr")
+    mode = state.get("interview_mode", "exam")
     transcript = format_transcript(state["messages"])
     transcript = transcript[-25000:]
     
     rubric_prompt = get_rubric_prompt(mode)
-    prompt = rubric_prompt.format(transcript=transcript)
+    if mode == "exam":
+        prompt = rubric_prompt.format(transcript=transcript, interaction_metrics="{}")
+    else:
+        prompt = rubric_prompt.format(transcript=transcript)
     
     raw_content = ""
     try:

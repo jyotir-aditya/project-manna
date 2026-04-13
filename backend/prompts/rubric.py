@@ -124,13 +124,97 @@ Here is the transcript:
 {transcript}
 """
 
+# ─── Exam Rubric (Tutor Screener) ───────────────────────────────────────────
+EXAM_RUBRIC = """You are an expert evaluator for tutor screening at Cuemath.
+Review the interview transcript and score the candidate on a 1-5 scale for these dimensions:
+
+1. communication_clarity: clear structure, understandable responses, no confusing jumps.
+2. warmth: encouraging and kind tone suitable for children.
+3. patience: calm and supportive approach when student struggles.
+4. ability_to_simplify: can explain concepts in child-friendly language.
+5. english_fluency: conversational grammar, vocabulary, and flow.
+
+Use these fixed weights:
+- communication_clarity: 0.25
+- warmth: 0.15
+- patience: 0.20
+- ability_to_simplify: 0.25
+- english_fluency: 0.15
+
+Also review provided interaction metrics:
+{interaction_metrics}
+
+Use metrics to adjust judgment where appropriate (very short answers, tangents, low responsiveness).
+
+Scoring rules:
+- Base every score strictly on the transcript + metrics provided.
+- Do NOT use default/sample values.
+- If evidence is weak, score lower (1-2), not neutral/high.
+- If candidate responses are very short, vague, or off-topic, reduce clarity/simplify/patience.
+- If transcript has fewer than 3 meaningful candidate turns, recommendation cannot be "pass".
+
+Return ONLY valid JSON with this exact shape and dynamic values:
+{{
+  "scores": {{
+    "communication_clarity": <number 1-5>,
+    "warmth": <number 1-5>,
+    "patience": <number 1-5>,
+    "ability_to_simplify": <number 1-5>,
+    "english_fluency": <number 1-5>
+  }},
+  "weights": {{
+    "communication_clarity": 0.25,
+    "warmth": 0.15,
+    "patience": 0.20,
+    "ability_to_simplify": 0.25,
+    "english_fluency": 0.15
+  }},
+  "weighted_overall": <number 1.0-5.0>,
+  "recommendation": {{
+    "decision": "pass|borderline|fail",
+    "reason": "<short reason grounded in transcript evidence>"
+  }},
+  "quotes": {{
+    "communication_clarity": "<direct quote from candidate>",
+    "warmth": "<direct quote from candidate>",
+    "patience": "<direct quote from candidate>",
+    "ability_to_simplify": "<direct quote from candidate>",
+    "english_fluency": "<direct quote from candidate>"
+  }},
+  "interaction_metrics": {{
+    "total_user_turns": <number>,
+    "one_word_answers": <number>,
+    "avg_user_words": <number>,
+    "long_tangent_answers": <number>,
+    "followup_compliance": <number>
+  }},
+  "wrong_answers": [
+    {{
+      "question": "<question asked>",
+      "candidate_answer": "<candidate response>",
+      "reason": "<why weak/incorrect for tutoring context>"
+    }}
+  ]
+}}
+
+Rules:
+- decision must be one of: pass, borderline, fail
+- weighted_overall must be between 1.0 and 5.0
+- provide exactly one quote per score dimension
+- quotes must be actual candidate wording from transcript, not invented stock phrases
+
+Transcript:
+{transcript}
+"""
+
 # ─── Mode router ──────────────────────────────────────────────────────────────
 def get_rubric_prompt(mode: str) -> str:
     return {
+    "exam": EXAM_RUBRIC,
         "hr": HR_RUBRIC,
         "technical": TECHNICAL_RUBRIC,
         "gd": GD_RUBRIC,
-    }.get(mode, HR_RUBRIC)
+  }.get(mode, EXAM_RUBRIC)
 
 # Legacy alias
-RUBRIC_PROMPT = HR_RUBRIC
+RUBRIC_PROMPT = EXAM_RUBRIC

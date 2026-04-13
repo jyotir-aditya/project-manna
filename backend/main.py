@@ -8,6 +8,7 @@ import time
 import re as _re
 from collections import defaultdict
 from langchain_core.messages import HumanMessage, AIMessage
+from typing import Any
 
 from models.schemas import SessionCreate, ChatTurn
 from graph.builder import interview_graph
@@ -18,6 +19,12 @@ import os
 
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+# Cost-optimized default for development.
+# For higher quality in production, set OPENAI_REALTIME_MODEL to "gpt-realtime-1.5".
+OPENAI_REALTIME_MODEL = os.getenv("OPENAI_REALTIME_MODEL", "gpt-realtime-mini")
+OPENAI_REALTIME_VOICE = os.getenv("OPENAI_REALTIME_VOICE", "alloy")
+EXAM_FINISH_MARKER = "[[END_EXAM]]"
 
 # ─── Constants ────────────────────────────────────────────────────────────────
 MAX_PDF_SIZE = 10 * 1024 * 1024  # 10 MB
@@ -140,14 +147,14 @@ def _run_graph_sync(input_state, config):
 
 
 # ─── /session ────────────────────────────────────────────────────────────────
-VALID_MODES = {"hr", "technical", "gd"}
+VALID_MODES = {"exam", "hr", "technical", "gd"}
 
 @app.post("/session")
 async def create_session(
     request: Request,
     user_id: str = Form(...),
     candidate_name: str = Form(...),
-    interview_mode: str = Form("hr"),
+    interview_mode: str = Form("exam"),
     file: UploadFile = File(None),
     current_user: dict = Depends(get_current_user),
 ):
@@ -155,7 +162,7 @@ async def create_session(
     if current_user.get("id") != user_id:
         raise HTTPException(status_code=403, detail="user_id does not match authenticated user.")
     if interview_mode not in VALID_MODES:
-        interview_mode = "hr"  # safe fallback
+        interview_mode = "exam"  # safe fallback
 
     # Sanitize candidate name to prevent prompt injection
     safe_name = _sanitize_name(candidate_name)
@@ -192,6 +199,93 @@ async def create_session(
     last_message = state.values.get("messages", [])[-1].content if state.values.get("messages") else ""
 
     return {"session_id": session_id, "message": last_message}
+
+
+class RealtimeSessionRequest(BaseModel):
+    session_id: str
+
+
+def _build_exam_realtime_instructions(candidate_name: str, resume_text: str) -> str:
+    safe_resume = (resume_text or "")[:2500]
+    return (
+        f"You are a warm, human-like Cuemath tutor screener interviewing {candidate_name}. "
+        "Run a short voice screening focused only on soft skills: communication clarity, warmth, "
+        "patience, ability to simplify for kids, and English fluency. Keep questions natural and conversational. "
+        "Ask follow-ups when answers are vague or too short. Avoid technical coding questions. "
+        "Primary question themes: explain simple concepts to children, handle confused students patiently, "
+        "encouragement tone, and classroom temperament. "
+        "Keep your spoken turns concise (1-2 sentences), empathetic, and professional. "
+        "After 4-5 meaningful candidate answers, conclude naturally. "
+        f"When you decide the interview is complete, include the exact token {EXAM_FINISH_MARKER} at the very end of your final response exactly once. "
+        "If candidate goes off-topic, gently steer back. "
+        f"Candidate resume context (optional): {safe_resume}"
+    )
+
+
+@app.post("/realtime/session")
+async def create_realtime_session(
+    request: Request,
+    payload: RealtimeSessionRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    await check_rate_limit(request.client.host)
+    _verify_session_owner(payload.session_id, current_user.get("id"))
+
+    if not OPENAI_API_KEY:
+        raise HTTPException(status_code=500, detail="OPENAI_API_KEY is not configured on the server.")
+
+    config = {"configurable": {"thread_id": payload.session_id}}
+    state = interview_graph.get_state(config)
+    candidate_name = "Candidate"
+    resume_text = ""
+    if state and state.values:
+        candidate_name = state.values.get("candidate_name", "Candidate")
+        resume_text = state.values.get("resume_text", "")
+    else:
+        rows = db_get_session(payload.session_id)
+        if rows:
+            candidate_name = rows[0].get("name", "Candidate")
+
+    instructions = _build_exam_realtime_instructions(candidate_name, resume_text)
+
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            resp = await client.post(
+                "https://api.openai.com/v1/realtime/sessions",
+                headers={
+                    "Authorization": f"Bearer {OPENAI_API_KEY}",
+                    "Content-Type": "application/json",
+                    "OpenAI-Beta": "realtime=v1",
+                },
+                json={
+                    "model": OPENAI_REALTIME_MODEL,
+                    "voice": OPENAI_REALTIME_VOICE,
+                    "modalities": ["audio", "text"],
+                    "instructions": instructions,
+                    "input_audio_transcription": {"model": "whisper-1"},
+                    "turn_detection": {
+                        "type": "server_vad",
+                        "silence_duration_ms": 700,
+                    },
+                },
+            )
+        if resp.status_code >= 400:
+            raise HTTPException(status_code=502, detail=f"Realtime session creation failed: {resp.text}")
+        data = resp.json()
+        client_secret = (data.get("client_secret") or {}).get("value")
+        if not client_secret:
+            raise HTTPException(status_code=502, detail="OpenAI realtime response missing client_secret.")
+
+        return {
+            "session_id": payload.session_id,
+            "client_secret": client_secret,
+            "model": data.get("model", OPENAI_REALTIME_MODEL),
+            "voice": data.get("voice", OPENAI_REALTIME_VOICE),
+            "expires_at": data.get("expires_at"),
+            "instructions": "exam_mode",
+        }
+    except httpx.HTTPError as e:
+        raise HTTPException(status_code=503, detail=f"Realtime upstream error: {str(e)}")
 
 
 # ─── /respond ────────────────────────────────────────────────────────────────
@@ -287,6 +381,7 @@ async def get_session(
             "candidate_name": db_row.get("name", "Candidate"),
             "history": [],
             "status": db_row.get("status", "active"),
+            "interview_mode": "exam",
             "restarted": True  # Frontend uses this to redirect to a fresh start
         }
 
@@ -301,7 +396,8 @@ async def get_session(
     return {
         "candidate_name": state.values.get("candidate_name", "Candidate"),
         "history": history,
-        "status": state.values.get("current_phase")
+        "status": state.values.get("current_phase"),
+        "interview_mode": state.values.get("interview_mode", "exam")
     }
 
 
@@ -480,6 +576,253 @@ async def generate_tts(
 # ─── /analytics/guidance ─────────────────────────────────────────────────────
 class AnalyticsRequest(BaseModel):
     history: list[dict]
+
+
+class ExamCompleteRequest(BaseModel):
+    session_id: str
+    transcript: list[dict[str, Any]]
+    interaction_metrics: dict[str, Any] = {}
+
+
+def _format_exam_transcript(items: list[dict[str, Any]]) -> str:
+    lines: list[str] = []
+    for item in items:
+        role = (item.get("role") or "").strip().lower()
+        text = (item.get("content") or "").strip()
+        if not text:
+            continue
+        if role == "user":
+            lines.append(f"Candidate: {text}")
+        elif role == "ai":
+            lines.append(f"Interviewer: {text}")
+    return "\n".join(lines)[:25000]
+
+
+def _safe_float(v: Any, fallback: float = 0.0) -> float:
+    try:
+        return float(v)
+    except Exception:
+        return fallback
+
+
+def _looks_like_static_exam_template(assessment: dict[str, Any]) -> bool:
+    scores = assessment.get("scores", {}) or {}
+    quotes = assessment.get("quotes", {}) or {}
+    rec = (assessment.get("recommendation", {}) or {}).get("reason", "")
+
+    expected_scores = {
+        "communication_clarity": 4,
+        "warmth": 4,
+        "patience": 3,
+        "ability_to_simplify": 4,
+        "english_fluency": 4,
+    }
+
+    score_match = all(_safe_float(scores.get(k), -1) == v for k, v in expected_scores.items())
+    quote_markers = [
+        "pizza into equal slices",
+        "it's okay to feel stuck",
+        "check after each one",
+        "rephrase and ask the child",
+    ]
+    quote_blob = " ".join(str(v).lower() for v in quotes.values())
+    has_template_quotes = any(m in quote_blob for m in quote_markers)
+    has_template_reason = "strong clarity and simplification" in str(rec).lower()
+    return score_match or has_template_quotes or has_template_reason
+
+
+def _extract_candidate_lines(transcript_text: str) -> list[str]:
+    lines = []
+    for line in transcript_text.splitlines():
+        if line.lower().startswith("candidate:"):
+            content = line.split(":", 1)[1].strip()
+            if content:
+                lines.append(content)
+    return lines
+
+
+def _heuristic_exam_assessment(transcript_text: str, interaction_metrics: dict[str, Any]) -> dict[str, Any]:
+    turns = int(_safe_float(interaction_metrics.get("total_user_turns"), 0))
+    avg_words = _safe_float(interaction_metrics.get("avg_user_words"), 0.0)
+    one_word = int(_safe_float(interaction_metrics.get("one_word_answers"), 0))
+    tangents = int(_safe_float(interaction_metrics.get("long_tangent_answers"), 0))
+    followup = _safe_float(interaction_metrics.get("followup_compliance"), 0.5)
+
+    base = 2.6
+    base += 0.4 if turns >= 5 else (-0.6 if turns <= 2 else 0.0)
+    base += max(-0.6, min(0.8, (avg_words - 10.0) / 18.0))
+    base -= min(0.8, one_word * 0.18)
+    base -= min(0.7, tangents * 0.2)
+    base += (followup - 0.5) * 0.8
+
+    def clamp(v: float) -> float:
+        return round(max(1.0, min(5.0, v)), 1)
+
+    scores = {
+        "communication_clarity": clamp(base - 0.1),
+        "warmth": clamp(base - 0.2),
+        "patience": clamp(base - 0.1 - (0.2 if one_word > 1 else 0.0)),
+        "ability_to_simplify": clamp(base),
+        "english_fluency": clamp(base + 0.1),
+    }
+
+    weights = {
+        "communication_clarity": 0.25,
+        "warmth": 0.15,
+        "patience": 0.20,
+        "ability_to_simplify": 0.25,
+        "english_fluency": 0.15,
+    }
+
+    weighted_overall = round(sum(scores[k] * weights[k] for k in weights), 2)
+    min_core = min(scores.values()) if scores else 1.0
+
+    if turns < 3:
+        decision = "fail"
+        reason = "Insufficient candidate evidence in transcript to validate tutoring readiness."
+    elif weighted_overall >= 3.6 and min_core >= 3.0:
+        decision = "pass"
+        reason = "Consistent soft-skill signals for child tutoring across clarity, simplification, and communication."
+    elif weighted_overall >= 2.8:
+        decision = "borderline"
+        reason = "Some tutoring signals present, but performance was inconsistent and needs improvement before next round."
+    else:
+        decision = "fail"
+        reason = "Current interview responses did not demonstrate sufficient tutoring soft-skill readiness."
+
+    candidate_lines = _extract_candidate_lines(transcript_text)
+    fallback_quote = candidate_lines[0] if candidate_lines else "Insufficient verbal evidence from candidate."
+    quotes = {
+        "communication_clarity": candidate_lines[0] if len(candidate_lines) > 0 else fallback_quote,
+        "warmth": candidate_lines[1] if len(candidate_lines) > 1 else fallback_quote,
+        "patience": candidate_lines[2] if len(candidate_lines) > 2 else fallback_quote,
+        "ability_to_simplify": candidate_lines[3] if len(candidate_lines) > 3 else fallback_quote,
+        "english_fluency": candidate_lines[4] if len(candidate_lines) > 4 else fallback_quote,
+    }
+
+    weak = []
+    if scores["ability_to_simplify"] < 3.0:
+        weak.append({
+            "question": "Concept explanation prompt",
+            "candidate_answer": quotes["ability_to_simplify"],
+            "reason": "Explanation lacked child-friendly simplification.",
+        })
+    if scores["patience"] < 3.0:
+        weak.append({
+            "question": "Student frustration handling",
+            "candidate_answer": quotes["patience"],
+            "reason": "Responses did not show strong patience scaffolding strategies.",
+        })
+
+    return {
+        "scores": scores,
+        "quotes": quotes,
+        "weights": weights,
+        "weighted_overall": weighted_overall,
+        "recommendation": {"decision": decision, "reason": reason},
+        "interaction_metrics": interaction_metrics,
+        "wrong_answers": weak,
+    }
+
+
+@app.post("/exam/complete")
+async def complete_exam_session(
+    request: Request,
+    payload: ExamCompleteRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    await check_rate_limit(request.client.host)
+    _verify_session_owner(payload.session_id, current_user.get("id"))
+
+    from langchain_core.messages import HumanMessage
+    from services.groq_client import get_json_llm
+    from prompts.rubric import get_rubric_prompt
+    import json
+    import re
+
+    transcript_text = _format_exam_transcript(payload.transcript)
+    interaction_json = json.dumps(payload.interaction_metrics or {}, ensure_ascii=True)
+    rubric_prompt = get_rubric_prompt("exam")
+    prompt = rubric_prompt.format(transcript=transcript_text, interaction_metrics=interaction_json)
+
+    assessment: dict[str, Any]
+    raw_content = ""
+    try:
+        json_llm = get_json_llm()
+        response = json_llm.invoke([HumanMessage(content=prompt)])
+        raw_content = response.content
+        match = re.search(r"\{.*\}", raw_content, re.DOTALL)
+        if match:
+            assessment = json.loads(match.group(0))
+        else:
+            assessment = json.loads(raw_content.replace("```json", "").replace("```", "").strip())
+    except Exception as e:
+        assessment = {
+            "error": f"Exam assessment parse error: {str(e)}",
+            "scores": {},
+            "quotes": {},
+            "weights": {},
+            "weighted_overall": 0,
+            "recommendation": {"decision": "hold", "reason": "Assessment generation failed."},
+            "interaction_metrics": payload.interaction_metrics or {},
+        }
+
+    scores = assessment.get("scores", {}) or {}
+    quotes = assessment.get("quotes", {}) or {}
+    weights = assessment.get("weights", {}) or {}
+    weighted_overall = _safe_float(assessment.get("weighted_overall"), 0.0)
+
+    if not weighted_overall and scores:
+        weighted_sum = 0.0
+        total_weight = 0.0
+        for k, v in scores.items():
+            w = _safe_float(weights.get(k), 0.0)
+            if w <= 0:
+                continue
+            weighted_sum += _safe_float(v, 0.0) * w
+            total_weight += w
+        if total_weight > 0:
+            weighted_overall = round(weighted_sum / total_weight, 2)
+
+    recommendation = assessment.get("recommendation", {"decision": "hold", "reason": "No recommendation generated."})
+    wrong_answers = assessment.get("wrong_answers", [])
+    interaction_metrics = assessment.get("interaction_metrics", payload.interaction_metrics or {})
+
+    if _looks_like_static_exam_template(assessment):
+        assessment = _heuristic_exam_assessment(transcript_text, payload.interaction_metrics or {})
+        scores = assessment.get("scores", {}) or {}
+        quotes = assessment.get("quotes", {}) or {}
+        weights = assessment.get("weights", {}) or {}
+        weighted_overall = _safe_float(assessment.get("weighted_overall"), 0.0)
+        recommendation = assessment.get("recommendation", {"decision": "hold", "reason": "No recommendation generated."})
+        wrong_answers = assessment.get("wrong_answers", [])
+        interaction_metrics = assessment.get("interaction_metrics", payload.interaction_metrics or {})
+
+    metadata = {
+        "quotes": quotes,
+        "weights": weights,
+        "weighted_overall": weighted_overall,
+        "recommendation": recommendation,
+        "interaction_metrics": interaction_metrics,
+        "wrong_answers": wrong_answers,
+        "mode": "exam",
+    }
+
+    save_assessment(payload.session_id, scores, metadata)
+    update_session_status(payload.session_id, "finished")
+
+    return {
+        "status": "finished",
+        "assessment": {
+            "scores": scores,
+            "quotes": quotes,
+            "weights": weights,
+            "weighted_overall": weighted_overall,
+            "recommendation": recommendation,
+            "interaction_metrics": interaction_metrics,
+            "wrong_answers": wrong_answers,
+        },
+    }
 
 @app.post("/analytics/guidance")
 async def generate_analytics_guidance(
