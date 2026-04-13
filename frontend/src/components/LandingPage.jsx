@@ -97,7 +97,7 @@ export default function LandingPage({ onGoToAuth }) {
                 </nav>
 
                 {/* ── HERO ── */}
-                <div className="relative z-10 w-full max-w-7xl mx-auto px-4 sm:px-8 md:px-14 pt-8 sm:pt-16 pb-0 flex flex-col lg:flex-row items-start gap-6 lg:gap-0 min-h-[400px] sm:min-h-[520px]">
+                <div className="relative z-10 w-full max-w-7xl mx-auto px-4 sm:px-8 md:px-14 pt-8 sm:pt-16 pb-0 flex flex-col lg:flex-row items-start gap-6 lg:gap-0 min-h-[400px] sm:min-h-screen">
                     {/* Left: Headline */}
                     <div className="lg:w-3/5 w-full">
                         <motion.div
@@ -187,7 +187,7 @@ export default function LandingPage({ onGoToAuth }) {
 
             {/* ───── SECTION 2: BEIGE "HOW IT WORKS" ───── */}
             <div className="bg-[#e8d5c0] py-6 px-4 md:px-8">
-                <section id="how-it-works" className="w-full max-w-5xl mx-auto bg-[#e8d5c0] rounded-[2.5rem] py-12 sm:py-16 px-4 sm:px-8">
+                <section id="how-it-works" className="w-full max-w-5xl mx-auto bg-[#e8d5c0] rounded-[2.5rem] py-12 sm:py-22 px-4 sm:px-8">
                     {/* Heading */}
                     <div className="text-center mb-10 sm:mb-14">
                         <div className="flex items-center justify-center gap-3 mb-3">
